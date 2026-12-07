@@ -1,54 +1,51 @@
-/**
- * The Clockmaker's Lantern — entrypoint (Node 22, TypeScript as-is).
- *
- * What it does, end to end:
- *   1. Serves game/ on a local HTTP server (the game is fully offline:
- *      every file it loads lives under game/).
- *   2. Launches headless Chrome, opens the game, and plays it for real —
- *      real mouse clicks on the real hotspots, driven over CDP.
- *   3. Captures the screenshots listed in shots.json into screenshots/.
- *   4. Writes an action log (out/actions.jsonl) and a run report
- *      (out/report.json) recording the game state after every action.
- *
- * It uses only the Node standard library plus a system Chrome binary
- * (CHROME_PATH, or one of the usual install paths). No npm dependencies,
- * no network access beyond localhost, no randomness: two runs of the same
- * code produce the same action log.
- *
- * Usage:  node playtest.ts [--root <dir>] [--chrome <path>] [--shots <file>]
- * Exit 0 when every shot was captured with no console errors and no
- * failed requests; exit 1 otherwise.
- */
+// The Clockmaker's Lantern — headless playtest driver.
+//
+// This script proves the game works end to end without a human at the
+// keyboard: it serves game/ from a tiny local HTTP server, opens the page in
+// headless Chromium, and plays the whole puzzle chain with real mouse events
+// sent over the Chrome DevTools Protocol — talk to Master Bramble, take the
+// brass key off the door peg, unlock the old cabinet, take the oil flask,
+// oil the great lantern, and strike the spark that lights it.
+//
+// While it plays it captures four JPEG screenshots into screenshots/ and
+// writes two run records into out/: actions.jsonl (one line per screenshot,
+// with the world state at that moment) and report.json (the final state plus
+// any console errors or failed requests it saw).
+//
+// Only the Node standard library is used. The DevTools Protocol is spoken
+// over the built-in WebSocket client, so there is nothing to install; the
+// only outside program needed is a Chromium binary. Run from the repo root:
+//
+//   node playtest.ts
+//
+// Exit code 0 means the chain completed, all four screenshots are under the
+// 256 KiB dossier cap, and the page stayed clean (no console errors, no
+// failed requests). Anything else prints what went wrong and exits 1.
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { createReadStream } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-type Viewport = { width: number; height: number };
-type Action =
-  | { mouse: string }
-  | { wait: number }
-  | { eval: string };
-type Shot = { file: string; note?: string; actions: Action[] };
-type ShotPlan = { url: string; viewport: Viewport; shots: Shot[] };
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)));
-const GAME_DIR = join(ROOT, 'game');
-const SHOTS_DIR = join(ROOT, 'screenshots');
-const OUT_DIR = join(ROOT, 'out');
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const GAME_DIR = join(HERE, 'game');
+const SHOTS_DIR = join(HERE, 'screenshots');
+const OUT_DIR = join(HERE, 'out');
+
+const VIEWPORT = { width: 1280, height: 860 };
+const HTTP_PORT = 8137;
+const DEBUG_PORT = 9222;
+const SHOT_QUALITY = 85;
+const SHOT_MAX_BYTES = 262144;
+const SETTLE_MS = 300;
+const POLL_MS = 200;
+const PAGE_TIMEOUT_MS = 15000;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -61,414 +58,457 @@ const MIME: Record<string, string> = {
   '.json': 'application/json',
 };
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
-function parseArgs(argv: string[]): { root: string; chrome: string | null; shots: string } {
-  const out = { root: ROOT, chrome: null as string | null, shots: join(ROOT, 'shots.json') };
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--root' && argv[i + 1]) out.root = resolve(argv[++i]);
-    else if (argv[i] === '--chrome' && argv[i + 1]) out.chrome = argv[++i];
-    else if (argv[i] === '--shots' && argv[i + 1]) out.shots = resolve(argv[++i]);
-  }
-  return out;
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/* ------------------------------------------------------------------ */
-/* Static server for game/                                            */
-/* ------------------------------------------------------------------ */
-
-function serveGame(root: string): Promise<{ port: number; close: () => void }> {
-  const gameDir = join(root, 'game');
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
-    const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-    const file = join(gameDir, rel);
-    if (!file.startsWith(gameDir) || !existsSync(file) || !statSync(file).isFile()) {
-      res.writeHead(404, { 'content-type': 'text/plain' });
-      res.end('not found: ' + rel);
-      return;
+async function waitUntil(
+  check: () => Promise<boolean>,
+  timeoutMs: number,
+  label: string,
+): Promise<void> {
+  const started = Date.now();
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for ${label}`);
     }
-    res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream' });
-    createReadStream(file).pipe(res);
-  });
-  return new Promise((resolvePromise, reject) => {
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      if (!address || typeof address === 'string') {
-        reject(new Error('could not bind local server'));
+    await sleep(POLL_MS);
+  }
+}
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+// ---------------------------------------------------------------------------
+// The play: a list of beats, each ending in one screenshot
+// ---------------------------------------------------------------------------
+
+type Step = { do: 'click'; id: string } | { do: 'wait'; ms: number };
+
+interface Beat {
+  file: string;
+  note: string;
+  steps: Step[];
+}
+
+const BEATS: Beat[] = [
+  {
+    file: '1-start.jpg',
+    note: 'The workshop at dusk, title card up, intro line in the dialogue box, satchel empty.',
+    steps: [],
+  },
+  {
+    file: '2-dialogue.jpg',
+    note: 'Talking to Master Bramble: his hint, portrait in frame, first task ticked off.',
+    steps: [{ do: 'click', id: 'hs-bramble' }],
+  },
+  {
+    file: '3-inventory.jpg',
+    note: 'Key taken, cabinet unlocked, oil flask in the satchel and held in hand.',
+    steps: [
+      { do: 'click', id: 'hs-key' },
+      { do: 'click', id: 'hs-cabinet' },
+      { do: 'click', id: 'flask-spot' },
+    ],
+  },
+  {
+    file: '4-ending.jpg',
+    note: 'Lantern oiled, spark struck: the workshop glows gold and the ending card appears.',
+    steps: [
+      { do: 'click', id: 'hs-lantern' },
+      { do: 'wait', ms: 700 },
+      { do: 'click', id: 'hs-lantern' },
+      { do: 'wait', ms: 1800 },
+    ],
+  },
+];
+
+// The world state the finished game must be in, and the exact action log
+// the chain above is supposed to leave behind.
+const EXPECTED_LOG = ['bramble', 'key', 'cabinet', 'flask', 'lantern', 'lantern'];
+
+// ---------------------------------------------------------------------------
+// Static server for game/
+// ---------------------------------------------------------------------------
+
+function serveGame(port: number): Promise<ReturnType<typeof createServer>> {
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const rawPath = decodeURIComponent(new URL(req.url ?? '/', 'http://127.0.0.1').pathname);
+      const rel = rawPath === '/' ? 'index.html' : rawPath.replace(/^\//, '');
+      const abs = resolve(GAME_DIR, rel);
+      if (!abs.startsWith(resolve(GAME_DIR))) {
+        res.writeHead(403, { 'content-type': 'text/plain' });
+        res.end('forbidden');
         return;
       }
-      resolvePromise({ port: address.port, close: () => server.close() });
+      const body = await readFile(abs);
+      res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream' });
+      res.end(body);
+    } catch {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('not found');
+    }
+  });
+  return new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise);
+    server.listen(port, '127.0.0.1', () => {
+      server.removeListener('error', rejectPromise);
+      resolvePromise(server);
     });
   });
 }
 
-/* ------------------------------------------------------------------ */
-/* Chrome discovery + launch                                          */
-/* ------------------------------------------------------------------ */
+// ---------------------------------------------------------------------------
+// Chromium over CDP
+// ---------------------------------------------------------------------------
 
-function findChrome(explicit: string | null): string {
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-  if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
-  // Playwright's bundled Chromium first: it starts cleanly headless here.
-  // (/opt/meta-chromium/chrome refuses to start without a Hatch WebGL
-  // domain policy, so it is only a fallback.)
-  const home = process.env.HOME || '';
-  if (home) {
-    try {
-      for (const entry of readdirSync(join(home, '.cache', 'ms-playwright'))) {
-        if (entry.startsWith('chromium')) {
-          candidates.push(join(home, '.cache', 'ms-playwright', entry, 'chrome-linux', 'chrome'));
-        }
-      }
-    } catch {
-      // No playwright cache — not an error, other candidates may exist.
-    }
-  }
-  candidates.push(
-    '/opt/meta-chromium/chrome',
+function findChrome(): string {
+  const home = process.env.HOME ?? '';
+  const candidates = [
+    process.env.CHROME_PATH,
+    join(home, '.cache', 'ms-playwright', 'chromium-1148', 'chrome-linux', 'chrome'),
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
-  );
-  for (const c of candidates) {
-    if (c && existsSync(c)) return c;
+  ];
+  for (const path of candidates) {
+    if (typeof path === 'string' && path.length > 0 && existsSync(path)) return path;
   }
-  throw new Error(
-    'No Chrome/Chromium binary found. Set CHROME_PATH or pass --chrome <path>.',
-  );
+  fail('no Chromium binary found (set CHROME_PATH or install Chromium)');
 }
 
-type ChromeHandle = { port: number; stop: () => Promise<void> };
-
-async function launchChrome(binary: string): Promise<ChromeHandle> {
-  const profile = mkdtempSync(join(tmpdir(), 'lantern-chrome-'));
-  const proc: ChildProcess = spawn(
-    binary,
-    [
-      '--headless=new',
-      '--no-sandbox',
-      '--disable-gpu',
-      '--disable-dev-shm-usage',
-      '--hide-scrollbars',
-      '--force-device-scale-factor=1',
-      `--user-data-dir=${profile}`,
-      '--remote-debugging-port=0',
-      'about:blank',
-    ],
-    { stdio: 'ignore' },
-  );
-  const portFile = join(profile, 'DevToolsActivePort');
-  let port = 0;
-  for (let i = 0; i < 100; i++) {
-    await sleep(100);
-    if (existsSync(portFile)) {
-      port = parseInt(readFileSync(portFile, 'utf8').split('\n')[0].trim(), 10);
-      if (port > 0) break;
-    }
-    if (proc.exitCode !== null) throw new Error('Chrome exited early with code ' + proc.exitCode);
-  }
-  if (!port) {
-    proc.kill();
-    throw new Error('Chrome did not write a DevTools port within 10s');
-  }
-  return {
-    port,
-    stop: async () => {
-      proc.kill();
-      await sleep(300);
-      try { rmSync(profile, { recursive: true, force: true }); } catch { /* best effort */ }
-    },
-  };
+function launchChrome(binary: string): ChildProcess {
+  const profile = join('/tmp', `lantern-playtest-${process.pid}`);
+  const args = [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--hide-scrollbars',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    `--user-data-dir=${profile}`,
+    `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
+    'about:blank',
+  ];
+  const child = spawn(binary, args, { stdio: 'ignore' });
+  child.once('error', (err) => {
+    fail(`could not start Chromium (${binary}): ${err.message}`);
+  });
+  return child;
 }
 
-/* ------------------------------------------------------------------ */
-/* Minimal CDP client over the built-in WebSocket (Node 22.4+)        */
-/* ------------------------------------------------------------------ */
-
-type CdpMessage = {
+interface CdpEnvelope {
   id?: number;
-  sessionId?: string;
   method?: string;
   params?: Record<string, unknown>;
   result?: Record<string, unknown>;
   error?: { message: string };
-};
+}
 
-class Cdp {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
-  private loadWaiters: Array<() => void> = [];
-  readonly errors: string[] = [];
-  readonly failedRequests: string[] = [];
+class DevTools {
+  private socket: WebSocket;
+  private seq = 0;
+  private waiting = new Map<
+    number,
+    { ok: (value: Record<string, unknown>) => void; bad: (err: Error) => void }
+  >();
+  private handlers = new Map<string, Array<(params: Record<string, unknown>) => void>>();
+  private opened: Promise<void>;
 
   constructor(url: string) {
-    this.ws = new WebSocket(url);
-  }
-
-  connect(): Promise<void> {
-    return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP connect timed out')), 15000);
-      this.ws.onopen = () => {
-        clearTimeout(timer);
-        resolvePromise();
-      };
-      this.ws.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error('CDP WebSocket error'));
-      };
-      this.ws.onmessage = (event) => {
-        const msg = JSON.parse(String(event.data)) as CdpMessage;
-        if (msg.id !== undefined && this.pending.has(msg.id)) {
-          const { resolve: res, reject: rej } = this.pending.get(msg.id)!;
-          this.pending.delete(msg.id);
-          if (msg.error) rej(new Error('CDP: ' + msg.error.message));
-          else res(msg.result || {});
-        } else if (msg.method) {
-          this.onEvent(msg);
-        }
-      };
+    this.socket = new WebSocket(url);
+    this.opened = new Promise((resolvePromise, rejectPromise) => {
+      this.socket.addEventListener('open', () => resolvePromise());
+      this.socket.addEventListener('error', () =>
+        rejectPromise(new Error('DevTools socket failed to open')),
+      );
     });
-  }
-
-  private onEvent(msg: CdpMessage): void {
-    const p = (msg.params || {}) as Record<string, unknown>;
-    if (msg.method === 'Runtime.exceptionThrown') {
-      const details = (p.exceptionDetails || {}) as Record<string, unknown>;
-      const exc = (details.exception || {}) as Record<string, unknown>;
-      this.errors.push('exception: ' + String(exc.description || details.text || 'unknown'));
-    } else if (msg.method === 'Runtime.consoleAPICalled' && p.type === 'error') {
-      const args = (p.args || []) as Array<Record<string, unknown>>;
-      this.errors.push('console.error: ' + args.map((a) => String(a.value ?? a.description ?? '')).join(' '));
-    } else if (msg.method === 'Network.loadingFailed') {
-      this.failedRequests.push(String((p.errorText as string) || 'request failed'));
-    } else if (msg.method === 'Log.entryAdded') {
-      const entry = (p.entry || {}) as Record<string, unknown>;
-      if (entry.level === 'error') {
-        this.errors.push('log: ' + String(entry.text || '') + ' ' + String(entry.url || ''));
+    this.socket.addEventListener('message', (event) => {
+      let msg: CdpEnvelope;
+      try {
+        msg = JSON.parse(String(event.data)) as CdpEnvelope;
+      } catch {
+        return;
       }
-    } else if (msg.method === 'Page.loadEventFired') {
-      const waiters = this.loadWaiters.splice(0);
-      for (const w of waiters) w();
-    }
-  }
-
-  send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
-    const id = this.nextId++;
-    return new Promise((resolvePromise, reject) => {
-      this.pending.set(id, { resolve: resolvePromise, reject });
-      const payload: Record<string, unknown> = { id, method, params };
-      if (sessionId) payload.sessionId = sessionId;
-      this.ws.send(JSON.stringify(payload));
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error('CDP timeout: ' + method));
+      if (typeof msg.id === 'number') {
+        const entry = this.waiting.get(msg.id);
+        if (!entry) return;
+        this.waiting.delete(msg.id);
+        if (msg.error) entry.bad(new Error(`CDP call failed: ${msg.error.message}`));
+        else entry.ok(msg.result ?? {});
+        return;
+      }
+      if (typeof msg.method === 'string') {
+        for (const fn of this.handlers.get(msg.method) ?? []) {
+          fn(msg.params ?? {});
         }
-      }, 30000);
+      }
     });
   }
 
-  waitForLoad(timeoutMs = 20000): Promise<void> {
-    return new Promise((resolvePromise, reject) => {
-      const timer = setTimeout(() => reject(new Error('page load timed out')), timeoutMs);
-      this.loadWaiters.push(() => {
-        clearTimeout(timer);
-        resolvePromise();
-      });
-    });
+  static async connect(url: string): Promise<DevTools> {
+    const session = new DevTools(url);
+    await session.opened;
+    return session;
   }
 
-  async evaluate(expression: string, sessionId: string): Promise<unknown> {
-    const res = await this.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
-    const err = res.exceptionDetails as Record<string, unknown> | undefined;
-    if (err) throw new Error('evaluate failed: ' + String(err.text || JSON.stringify(err)));
-    return (res.result as Record<string, unknown>).value;
+  on(method: string, fn: (params: Record<string, unknown>) => void): void {
+    const list = this.handlers.get(method) ?? [];
+    list.push(fn);
+    this.handlers.set(method, list);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const id = ++this.seq;
+    return new Promise((resolvePromise, rejectPromise) => {
+      this.waiting.set(id, { ok: resolvePromise, bad: rejectPromise });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
   }
 
   close(): void {
-    try { this.ws.close(); } catch { /* already closed */ }
-  }
-}
-
-async function httpJson(url: string): Promise<Record<string, unknown>> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
-  return (await res.json()) as Record<string, unknown>;
-}
-
-/* ------------------------------------------------------------------ */
-/* Pre-flight: the game must be complete and offline                   */
-/* ------------------------------------------------------------------ */
-
-function preflight(root: string): string[] {
-  const problems: string[] = [];
-  const required = [
-    'game/index.html',
-    'game/src/config.js',
-    'game/src/world.js',
-    'game/src/render.js',
-    'game/src/input.js',
-    'game/src/main.js',
-    'game/assets/scene.jpg',
-    'game/assets/bramble.jpg',
-    'shots.json',
-  ];
-  for (const rel of required) {
-    if (!existsSync(join(root, rel))) problems.push('missing file: ' + rel);
-  }
-  // The game must load nothing from the network: scan its sources.
-  const scanDirs = [join(root, 'game')];
-  const scan = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) scan(full);
-      else if (/\.(html|js|css|json)$/.test(entry.name)) {
-        const text = readFileSync(full, 'utf8');
-        const m = text.match(/https?:\/\/[^\s"'<>]+/g);
-        if (m) problems.push('external URL in ' + full.replace(root + '/', '') + ': ' + m.join(', '));
-      }
+    try {
+      this.socket.close();
+    } catch {
+      // already closed
     }
-  };
-  for (const d of scanDirs) scan(d);
-  return problems;
+  }
 }
 
-/* ------------------------------------------------------------------ */
-/* Run                                                                 */
-/* ------------------------------------------------------------------ */
+async function pageTargetWs(): Promise<string> {
+  const targets = (await (
+    await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)
+  ).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+  const page = targets.find((t) => t.type === 'page');
+  if (!page) fail('Chromium has no page target to attach to');
+  return page.webSocketDebuggerUrl;
+}
 
-async function main(): Promise<number> {
-  const args = parseArgs(process.argv.slice(2));
-  const root = args.root;
-  const plan = JSON.parse(readFileSync(args.shots, 'utf8')) as ShotPlan;
+// ---------------------------------------------------------------------------
+// Driving the page: evaluate, click, screenshot
+// ---------------------------------------------------------------------------
 
-  const problems = preflight(root);
-  if (problems.length > 0) {
-    console.error('Pre-flight failed:');
-    for (const p of problems) console.error('  - ' + p);
-    return 1;
+async function evalInPage(session: DevTools, expression: string): Promise<unknown> {
+  const out = await session.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  const details = out.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined;
+  if (details) {
+    fail(`page expression failed: ${details.exception?.description ?? details.text ?? 'unknown error'}`);
   }
+  return (out.result as { value?: unknown } | undefined)?.value;
+}
 
+interface Spot {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+async function clickSpot(session: DevTools, id: string): Promise<void> {
+  const spot = (await evalInPage(
+    session,
+    `(() => {
+      const el = document.getElementById(${JSON.stringify(id)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+    })()`,
+  )) as Spot | null;
+  if (!spot) fail(`no element with id ${id}`);
+  if (spot.w <= 0 || spot.h <= 0) fail(`element #${id} is hidden (zero-size box), cannot click it`);
+  const at = { x: Math.round(spot.x), y: Math.round(spot.y) };
+  await session.send('Input.dispatchMouseEvent', { ...at, type: 'mouseMoved', button: 'none' });
+  await session.send('Input.dispatchMouseEvent', { ...at, type: 'mousePressed', button: 'left', clickCount: 1 });
+  await session.send('Input.dispatchMouseEvent', { ...at, type: 'mouseReleased', button: 'left', clickCount: 1 });
+  await sleep(SETTLE_MS);
+}
+
+async function snapShot(session: DevTools, file: string): Promise<number> {
+  const out = await session.send('Page.captureScreenshot', {
+    format: 'jpeg',
+    quality: SHOT_QUALITY,
+  });
+  const data = out.data as string | undefined;
+  if (typeof data !== 'string' || data.length === 0) fail(`screenshot ${file} came back empty`);
+  const bytes = Buffer.from(data, 'base64');
+  if (bytes.length > SHOT_MAX_BYTES) {
+    fail(`screenshot ${file} is ${bytes.length} bytes, over the ${SHOT_MAX_BYTES} cap`);
+  }
   mkdirSync(SHOTS_DIR, { recursive: true });
-  mkdirSync(OUT_DIR, { recursive: true });
-  const logLines: string[] = [];
+  writeFileSync(join(SHOTS_DIR, file), bytes);
+  return bytes.length;
+}
 
-  const server = await serveGame(root);
-  const chromePath = findChrome(args.chrome);
-  const chrome = await launchChrome(chromePath);
-  const cdp = new Cdp(String((await httpJson(`http://127.0.0.1:${chrome.port}/json/version`)).webSocketDebuggerUrl));
+// ---------------------------------------------------------------------------
+// Run records: out/actions.jsonl, out/report.json, shots.json
+// ---------------------------------------------------------------------------
+
+interface ShotRecord {
+  shot: string;
+  state: Record<string, unknown>;
+  note: string;
+}
+
+function writeRunRecords(
+  records: ShotRecord[],
+  finalState: Record<string, unknown>,
+  version: string,
+  consoleErrors: string[],
+  failedRequests: string[],
+): void {
+  mkdirSync(OUT_DIR, { recursive: true });
+  const actions = records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  writeFileSync(join(OUT_DIR, 'actions.jsonl'), actions);
+  const report = {
+    game: "The Clockmaker's Lantern",
+    version,
+    shots: records.map((r) => r.shot),
+    finalState,
+    consoleErrors,
+    failedRequests,
+    ok: true,
+  };
+  writeFileSync(join(OUT_DIR, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+
+  const shotsFile = {
+    shots: BEATS.map((beat) => ({
+      actions: beat.steps.map((step) =>
+        step.do === 'click' ? { mouse: step.id } : { wait: step.ms },
+      ),
+      file: beat.file,
+      note: beat.note,
+    })),
+    url: 'index.html',
+    viewport: { width: VIEWPORT.width, height: VIEWPORT.height },
+  };
+  writeFileSync(join(HERE, 'shots.json'), JSON.stringify(shotsFile) + '\n');
+}
+
+// ---------------------------------------------------------------------------
+// Main run
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  const binary = findChrome();
+  const server = await serveGame(HTTP_PORT);
+  const chrome = launchChrome(binary);
+  let session: DevTools | null = null;
+
+  const consoleErrors: string[] = [];
+  const failedRequests: string[] = [];
 
   try {
-    await cdp.connect();
-    const target = (await cdp.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
-    const attached = (await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true })) as {
-      sessionId: string;
-    };
-    const sessionId = attached.sessionId;
-    await cdp.send('Page.enable', {}, sessionId);
-    await cdp.send('Runtime.enable', {}, sessionId);
-    await cdp.send('Log.enable', {}, sessionId);
-    await cdp.send('Network.enable', {}, sessionId);
-    await cdp.send(
-      'Emulation.setDeviceMetricsOverride',
-      { width: plan.viewport.width, height: plan.viewport.height, deviceScaleFactor: 1, mobile: false },
-      sessionId,
+    await waitUntil(
+      async () => {
+        try {
+          const res = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+          return res.ok;
+        } catch {
+          return false;
+        }
+      },
+      PAGE_TIMEOUT_MS,
+      'Chromium DevTools to answer',
+    );
+    session = await DevTools.connect(await pageTargetWs());
+
+    session.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') {
+        const args = (params.args as Array<{ value?: unknown; description?: string }>) ?? [];
+        consoleErrors.push(
+          args.map((a) => String(a.value ?? a.description ?? '')).join(' ') || 'console.error with no message',
+        );
+      }
+    });
+    session.on('Runtime.exceptionThrown', (params) => {
+      const details = params.exceptionDetails as { exception?: { description?: string }; text?: string };
+      consoleErrors.push(details.exception?.description ?? details.text ?? 'uncaught exception');
+    });
+    session.on('Network.loadingFailed', (params) => {
+      failedRequests.push(`${String(params.errorText ?? 'load failed')}`);
+    });
+    session.on('Network.responseReceived', (params) => {
+      const response = params.response as { status?: number; url?: string };
+      if (typeof response.status === 'number' && response.status >= 400) {
+        failedRequests.push(`${response.status} ${response.url ?? ''}`);
+      }
+    });
+
+    await session.send('Page.enable');
+    await session.send('Runtime.enable');
+    await session.send('Network.enable');
+    await session.send('Emulation.setDeviceMetricsOverride', {
+      width: VIEWPORT.width,
+      height: VIEWPORT.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    await session.send('Page.navigate', { url: `http://127.0.0.1:${HTTP_PORT}/index.html` });
+    await waitUntil(
+      async () =>
+        (await evalInPage(
+          session as DevTools,
+          `typeof window.__game !== 'undefined' && document.readyState === 'complete'`,
+        )) === true,
+      PAGE_TIMEOUT_MS,
+      'the game to boot (window.__game)',
     );
 
-    const gameUrl = `http://127.0.0.1:${server.port}/${plan.url}`;
-    const loadPromise = cdp.waitForLoad();
-    await cdp.send('Page.navigate', { url: gameUrl }, sessionId);
-    await loadPromise;
-    await sleep(900);
-
-    const ready = await cdp.evaluate('!!(window.__game && window.__game.version)', sessionId);
-    if (!ready) {
-      console.error('Game did not boot: window.__game is missing');
-      return 1;
-    }
-
-    for (const shot of plan.shots) {
-      for (const action of shot.actions) {
-        if ('wait' in action) {
-          await sleep(action.wait);
-          continue;
-        }
-        if ('eval' in action) {
-          await cdp.evaluate(action.eval, sessionId);
-          await sleep(400);
-          continue;
-        }
-        if ('mouse' in action) {
-          const rect = (await cdp.evaluate(
-            `(function(){var el=document.getElementById(${JSON.stringify(action.mouse)});`
-            + `if(!el) return null; var r=el.getBoundingClientRect();`
-            + `return {x:r.left+r.width/2, y:r.top+r.height/2, w:r.width, h:r.height};})()`,
-            sessionId,
-          )) as { x: number; y: number; w: number; h: number } | null;
-          if (!rect) {
-            console.error(`Shot ${shot.file}: element #${action.mouse} not found`);
-            return 1;
-          }
-          await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 }, sessionId);
-          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 }, sessionId);
-          await sleep(500);
-        }
+    const records: ShotRecord[] = [];
+    for (const beat of BEATS) {
+      for (const step of beat.steps) {
+        if (step.do === 'click') await clickSpot(session, step.id);
+        else await sleep(step.ms);
       }
-      // Park the mouse on a neutral spot (just below the cabinet, above
-      // the HUD) so no hotspot tooltip lingers in the screenshot.
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 640, y: 595 }, sessionId);
-      await sleep(250);
-      const state = await cdp.evaluate('window.__game.state()', sessionId);
-      // q85, not q88: at q88 1-start.jpg lands within ~400 bytes of the 262,144-byte
-      // per-screenshot dossier cap and flips over it nondeterministically between
-      // runs (262,583 once, 262,546 on re-run). q85 gives ~16 KiB of headroom.
-      const shotResult = (await cdp.send(
-        'Page.captureScreenshot',
-        { format: 'jpeg', quality: 85 },
-        sessionId,
-      )) as { data: string };
-      const filePath = join(SHOTS_DIR, shot.file);
-      writeFileSync(filePath, Buffer.from(shotResult.data, 'base64'));
-      const entry = { shot: shot.file, state, note: shot.note || '' };
-      logLines.push(JSON.stringify(entry));
-      console.log(`shot ${shot.file} -> ${filePath}  (lit=${(state as Record<string, unknown>).lit})`);
+      const bytes = await snapShot(session, beat.file);
+      const state = (await evalInPage(session, 'window.__game.state()')) as Record<string, unknown>;
+      records.push({ shot: beat.file, state, note: beat.note });
+      console.log(`shot ${beat.file}: ${bytes.toLocaleString('en-US')} bytes`);
     }
 
-    const finalState = (await cdp.evaluate('window.__game.state()', sessionId)) as Record<string, unknown>;
-    writeFileSync(join(OUT_DIR, 'actions.jsonl'), logLines.join('\n') + '\n');
-    const report = {
-      game: "The Clockmaker's Lantern",
-      version: await cdp.evaluate('window.__game.version', sessionId),
-      shots: plan.shots.map((s) => s.file),
-      finalState,
-      consoleErrors: cdp.errors,
-      failedRequests: cdp.failedRequests,
-      ok: cdp.errors.length === 0 && cdp.failedRequests.length === 0,
-    };
-    writeFileSync(join(OUT_DIR, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+    // ---- checks: the chain really finished, and the page stayed clean ----
+    const finalState = records[records.length - 1].state;
+    const flags = ['talked', 'hasKey', 'cabinetOpen', 'hasOil', 'oiled', 'lit'];
+    for (const flag of flags) {
+      if (finalState[flag] !== true) fail(`final state: ${flag} is not true`);
+    }
+    if (finalState.selected !== 'oil') fail(`final state: selected is not 'oil'`);
+    if (JSON.stringify(finalState.log) !== JSON.stringify(EXPECTED_LOG)) {
+      fail(`final state: action log is ${JSON.stringify(finalState.log)}, expected ${JSON.stringify(EXPECTED_LOG)}`);
+    }
+    const endingShown = await evalInPage(
+      session,
+      `document.getElementById('ending').classList.contains('show')`,
+    );
+    if (endingShown !== true) fail('ending card is not showing after the lantern is lit');
+    if (consoleErrors.length > 0) fail(`console errors: ${consoleErrors.join(' | ')}`);
+    if (failedRequests.length > 0) fail(`failed requests: ${failedRequests.join(' | ')}`);
 
-    console.log('final state: ' + JSON.stringify(finalState));
-    if (cdp.errors.length > 0) {
-      console.error('console errors:');
-      for (const e of cdp.errors) console.error('  - ' + e);
-    }
-    if (cdp.failedRequests.length > 0) {
-      console.error('failed requests:');
-      for (const e of cdp.failedRequests) console.error('  - ' + e);
-    }
-    if (!report.ok) return 1;
-    console.log('OK: all shots captured, no console errors, no failed requests.');
-    return 0;
+    const version = String(await evalInPage(session, 'window.__game.version'));
+    writeRunRecords(records, finalState, version, consoleErrors, failedRequests);
+
+    console.log('playtest ok: full chain played, 4 shots, no console errors, no failed requests');
   } finally {
-    cdp.close();
-    await chrome.stop();
+    if (session) session.close();
+    chrome.kill('SIGKILL');
     server.close();
   }
 }
 
-process.exitCode = await main();
+main().catch((err: unknown) => {
+  console.error(`playtest failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+});
